@@ -53,3 +53,45 @@ scp lists/2/mix/mix.mp3 debian@$VPS_HOST:/srv/dj/mp3/2/dj-mix.mp3
 
 After the first run make the GHCR package public (Packages → dj → Package settings → Change visibility),
 then re-run the workflow.
+
+## Backups
+
+Every night at 5:00 (Warsaw) the CronJob `dj-backup` copies `/srv/dj` (the mp3s, zips, mixes and `data/*.json`) to two
+[restic](https://restic.net) repositories and checks them:
+
+- `/mnt/backup/dj` on the server's second disk, for mistakes, bad updates and a failure of the system disk,
+- `dj` in the bucket `walczaki-backup` in Cloudflare R2, encrypted, for when the whole server is lost.
+
+Each keeps 14 daily, 8 weekly, 12 monthly and 10 yearly copies. Unchanged files take no extra space. The work files in
+`lists/` on your computer are not in them.
+
+The keys to R2 and the password of the copies there are in the secret `backup-r2`, made by hand as described in
+[garden](https://github.com/mwalczak/garden#backups), here in the namespace `default`. **Without the password the copies
+in R2 can't be read.** Without the secret, only the copy on the server is made.
+
+The workflow **Backups** fails when the last good copy is over a day old, so GitHub sends an e-mail. Started by hand, it
+makes a copy right away. GitHub pauses scheduled workflows after 60 days without commits (it e-mails first): the copies
+go on, but nobody is told when they fail, so re-enable it under Actions.
+
+The disk is mounted at `/mnt/backup` by its line in `/etc/fstab`, and shared with the other projects. When it isn't
+mounted, copies fail instead of filling the system disk. A new server needs such a disk and the directory
+`/mnt/backup/dj` (`sudo mkdir`) before its first copy.
+
+To restore, on the server:
+
+```sh
+kubectl create job --from=cronjob/dj-backup dj-before-restore    # keep the present state too
+kubectl wait --for=condition=complete job/dj-before-restore --timeout=1h
+kubectl logs job/dj-before-restore                               # lists the copies: pick an ID
+
+kubectl create job --from=cronjob/dj-restore dj-restore --dry-run=client -o yaml |
+  sed 's/value: latest/value: 1a2b3c4d/' | kubectl apply -f -    # the ID; `latest` would be the copy just made
+kubectl wait --for=condition=complete job/dj-restore --timeout=1h
+kubectl delete job dj-before-restore dj-restore
+```
+
+To take the copy from R2, where the IDs differ, also add `-e 's/value: server/value: r2/'` to `sed` (and `-e` before the
+other expression). The job `dj-before-restore` lists the copies of both. On a new server skip that job and take
+`latest`, before the first nightly copy.
+
+Files from the copy are put back, and files added since stay on the disk. The page works all the time.
